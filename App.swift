@@ -129,10 +129,10 @@ final class AwakeViewModel: ObservableObject {
 
     func popoverOpened() {
         isPopoverOpen = true
-        refresh()
         launchAtLogin = SMAppService.mainApp.status == .enabled
         if keepAwakeTimer != nil { startCountdownTicker() }
         updateCountdownText()
+        refreshAsync()
     }
 
     func popoverClosed() {
@@ -208,21 +208,33 @@ final class AwakeViewModel: ObservableObject {
     }
 
     func refresh() {
-        let on = readSleepDisabled()
-        applyState(on: on)
-        if on { enforceSafetyNets() }
+        let snap = Self.readSystemSnapshot()
+        applyState(on: snap.on, batt: snap.batt)
+        if snap.on { enforceSafetyNets(batt: snap.batt) }
     }
 
-    private func applyState(on: Bool) {
-        isOn = on
+    func refreshAsync() {
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let snap = Self.readSystemSnapshot()
+            await MainActor.run {
+                guard let self else { return }
+                self.applyState(on: snap.on, batt: snap.batt)
+                if snap.on { self.enforceSafetyNets(batt: snap.batt) }
+            }
+        }
+    }
+
+    private func applyState(on: Bool, batt: (onBattery: Bool, discharging: Bool, percent: Int)? = nil) {
+        if isOn != on { isOn = on }
         if !on { cancelKeepAwakeTimer() }
-        let batt = batteryStatus()
-        batteryPercent = batt.percent
-        isArmedOnBattery = on && batt.onBattery && batt.discharging
-        let glyph: SleepGlyph = on ? (isArmedOnBattery ? .armed : .on) : .off
+        let batt = batt ?? Self.readBatteryStatus()
+        if batteryPercent != batt.percent { batteryPercent = batt.percent }
+        let armed = on && batt.onBattery && batt.discharging
+        if isArmedOnBattery != armed { isArmedOnBattery = armed }
+        let glyph: SleepGlyph = on ? (armed ? .armed : .on) : .off
         let tip: String
         if on {
-            tip = isArmedOnBattery
+            tip = armed
                 ? "Awake: on (battery). Cutoff at \(batteryFloorPercent)% or Low Power Mode."
                 : "Awake: on. Stays awake with lid closed."
         } else {
@@ -279,20 +291,20 @@ final class AwakeViewModel: ObservableObject {
         countdownText = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 
-    private func enforceSafetyNets() {
-        let batt = batteryStatus()
-        batteryPercent = batt.percent
+    private func enforceSafetyNets(batt: (onBattery: Bool, discharging: Bool, percent: Int)? = nil) {
+        let batt = batt ?? Self.readBatteryStatus()
+        if batteryPercent != batt.percent { batteryPercent = batt.percent }
         guard batt.onBattery, batt.discharging else { return }
         if batt.percent <= batteryFloorPercent {
             setDisableSleep(false)
             userForcedOn = false
-            applyState(on: readSleepDisabled())
+            applyState(on: Self.readSleepDisabled())
             notify("Battery low (\(batt.percent)%). Awake turned off.")
             return
         }
         if ProcessInfo.processInfo.isLowPowerModeEnabled && !userForcedOn {
             setDisableSleep(false)
-            applyState(on: readSleepDisabled())
+            applyState(on: Self.readSleepDisabled())
             notify("Low Power Mode on. Awake turned off.")
         }
     }
@@ -363,8 +375,12 @@ final class AwakeViewModel: ObservableObject {
                 String(data: errData, encoding: .utf8) ?? "")
     }
 
-    private func readSleepDisabled() -> Bool {
-        let out = runCapture("/usr/bin/pmset", ["-g"])
+    nonisolated static func readSystemSnapshot() -> (on: Bool, batt: (onBattery: Bool, discharging: Bool, percent: Int)) {
+        (readSleepDisabled(), readBatteryStatus())
+    }
+
+    nonisolated static func readSleepDisabled() -> Bool {
+        let out = runCaptureStatic("/usr/bin/pmset", ["-g"])
         for line in out.split(whereSeparator: { $0 == "\n" }) {
             if line.range(of: "SleepDisabled", options: .caseInsensitive) != nil {
                 let toks = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
@@ -374,8 +390,8 @@ final class AwakeViewModel: ObservableObject {
         return false
     }
 
-    private func batteryStatus() -> (onBattery: Bool, discharging: Bool, percent: Int) {
-        let out = runCapture("/usr/bin/pmset", ["-g", "batt"])
+    nonisolated static func readBatteryStatus() -> (onBattery: Bool, discharging: Bool, percent: Int) {
+        let out = runCaptureStatic("/usr/bin/pmset", ["-g", "batt"])
         let onBattery = out.contains("Battery Power")
         let discharging = out.range(of: "discharging", options: .caseInsensitive) != nil
         var percent = 100
@@ -385,14 +401,17 @@ final class AwakeViewModel: ObservableObject {
         return (onBattery, discharging, percent)
     }
 
+    private func readSleepDisabled() -> Bool { Self.readSleepDisabled() }
+    private func batteryStatus() -> (onBattery: Bool, discharging: Bool, percent: Int) { Self.readBatteryStatus() }
+
     private func notify(_ message: String) {
         let safe = message.replacingOccurrences(of: "\"", with: "\\\"")
         let script = "display notification \"\(safe)\" with title \"Awake\" sound name \"Tink\""
-        _ = runCapture("/usr/bin/osascript", ["-e", script])
+        _ = Self.runCaptureStatic("/usr/bin/osascript", ["-e", script])
     }
 
     @discardableResult
-    private func runCapture(_ launchPath: String, _ args: [String]) -> String {
+    nonisolated static func runCaptureStatic(_ launchPath: String, _ args: [String]) -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = args
@@ -732,6 +751,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var popover: NSPopover?
     private var localKeyMonitor: Any?
     private var lastClosedAt: Date = .distantPast
+    private var lastOpenedAt: Date = .distantPast
+    private var showGeneration: Int = 0
+    private var isExplicitlyClosing: Bool = false
 
     private let offGlyph = makeAwakeGlyph(.off)
     private let onGlyph = makeAwakeGlyph(.on)
@@ -809,19 +831,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc private func togglePopoverFromStatusItem(_ sender: Any?) {
         guard let pop = popover else { return }
         if pop.isShown {
+            isExplicitlyClosing = true
+            pop.behavior = .transient
             pop.performClose(sender)
-        } else if Date().timeIntervalSince(lastClosedAt) > 0.20 {
+        } else if Date().timeIntervalSince(lastClosedAt) > 0.25 {
             showPopover()
         }
     }
 
     private func showPopover() {
         guard let pop = popover, let button = statusItem?.button, !pop.isShown else { return }
-        pop.behavior = .transient
+        showGeneration &+= 1
+        let gen = showGeneration
+        lastOpenedAt = Date()
+        isExplicitlyClosing = false
+
+        // Pre-measure SwiftUI view so the popover opens at exact final height with zero resize flicker.
+        if let v = pop.contentViewController?.view {
+            v.layoutSubtreeIfNeeded()
+            let fit = v.fittingSize
+            if fit.width > 0, fit.height > 0 {
+                pop.contentSize = fit
+            }
+        }
+
+        // Guard against macOS transient auto-dismiss during async app activation / mouseUp settle.
+        pop.behavior = .applicationDefined
         NSApplication.shared.activate(ignoringOtherApps: true)
         let anchor = button.window?.contentView ?? button
         pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
         pop.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.showGeneration == gen, self.popover?.isShown == true else { return }
+            self.popover?.behavior = .transient
+        }
     }
 
     func popoverWillShow(_ notification: Notification) {
@@ -830,9 +874,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         installKeyMonitor()
     }
 
-    func popoverShouldClose(_ popover: NSPopover) -> Bool { true }
+    func popoverDidShow(_ notification: Notification) {
+        // Re-assert highlight after AppKit's mouseUp button tracking clears it.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.popover?.isShown == true else { return }
+            self.statusItem?.button?.highlight(true)
+        }
+    }
+
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        if !isExplicitlyClosing && Date().timeIntervalSince(lastOpenedAt) < 0.25 {
+            return false
+        }
+        return true
+    }
 
     func popoverDidClose(_ notification: Notification) {
+        isExplicitlyClosing = false
+        showGeneration &+= 1
         lastClosedAt = Date()
         removeKeyMonitor()
         statusItem?.button?.highlight(false)
