@@ -1,26 +1,17 @@
 #!/usr/bin/env bash
-# build.sh — compile Sleepless.app from source with the Command Line Tools only.
-#
-# No Xcode project, no Package.swift: just `swiftc` + a hand-assembled .app bundle,
-# ad-hoc signed. Works from any clone (no hardcoded paths or usernames).
+# build.sh — compile Awake.app from source with Command Line Tools only.
 #
 # Usage:
-#   ./build.sh                      # build into ./build/Sleepless.app
+#   ./build.sh                      # build into ./build/Awake.app
 #   ./build.sh /Applications        # build straight into /Applications
 #   DEST=/Applications ./build.sh   # same, via env
-#   ./build.sh --regen-icon         # re-render the .icns from make-icon.swift first
-#
-# It NEVER touches sudo, sleep settings, or the menu bar. Use install.sh for the
-# passwordless grant + login item.
+#   ./build.sh --regen-icon         # re-render Awake.icns from make-icon.swift first
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_NAME="Sleepless"
-# macOS arm64 target. Sleepless is verified on macOS 26 (Tahoe) / Apple Silicon.
-# Override with TARGET=... (e.g. CI on a runner whose SDK predates macOS 26).
+APP_NAME="Awake"
 TARGET="${TARGET:-arm64-apple-macos26.0}"
 
-# Destination: first non-flag arg, else $DEST, else ./build
 DEST="${DEST:-}"
 REGEN_ICON=0
 for arg in "$@"; do
@@ -39,27 +30,25 @@ echo "    repo:   $REPO"
 echo "    dest:   $DEST"
 echo "    target: $TARGET"
 
-command -v swiftc >/dev/null || { echo "error: swiftc not found. Install the Command Line Tools: xcode-select --install" >&2; exit 1; }
+command -v swiftc >/dev/null || { echo "error: swiftc not found. Install Command Line Tools: xcode-select --install" >&2; exit 1; }
 
-# 1. Optionally regenerate the icon from the SF Symbol (needs a GUI session for AppKit).
 ICNS="$REPO/assets/$APP_NAME.icns"
-if [ "$REGEN_ICON" = "1" ]; then
-  echo "==> Regenerating icon from make-icon.swift"
+if [ "$REGEN_ICON" = "1" ] || [ ! -f "$ICNS" ]; then
+  echo "==> Generating icon from make-icon.swift"
   TMP_ICON="$(mktemp -d)"
   swiftc -O -framework AppKit "$REPO/make-icon.swift" -o "$TMP_ICON/mkicon"
   "$TMP_ICON/mkicon" "$TMP_ICON"
-  iconutil -c icns "$TMP_ICON/$APP_NAME.iconset" -o "$REPO/assets/$APP_NAME.icns"
+  mkdir -p "$REPO/assets"
+  iconutil -c icns "$TMP_ICON/$APP_NAME.iconset" -o "$ICNS"
   rm -rf "$TMP_ICON"
 fi
-[ -f "$ICNS" ] || { echo "error: missing $ICNS (run ./build.sh --regen-icon)" >&2; exit 1; }
 
-# 2. Compile the executable.
 echo "==> Compiling App.swift"
 BIN_TMP="$(mktemp -d)"
-swiftc -O -parse-as-library -target "$TARGET" -framework AppKit -framework ServiceManagement \
+swiftc -O -parse-as-library -target "$TARGET" \
+  -framework AppKit -framework SwiftUI -framework ServiceManagement -framework QuartzCore \
   "$REPO/App.swift" -o "$BIN_TMP/$APP_NAME"
 
-# 3. Assemble the bundle: Contents/{Info.plist, MacOS/<exe>, Resources/<name>.icns}
 echo "==> Assembling bundle"
 rm -rf "$APP"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
@@ -67,19 +56,22 @@ cp "$REPO/Info.plist" "$CONTENTS/Info.plist"
 cp "$BIN_TMP/$APP_NAME" "$CONTENTS/MacOS/$APP_NAME"
 cp "$ICNS" "$CONTENTS/Resources/$APP_NAME.icns"
 chmod +x "$CONTENTS/MacOS/$APP_NAME"
-# Ship the grant + uninstall scripts inside the bundle so Homebrew-cask users (who get
-# only the .app) can run the one-time passwordless grant and a clean uninstall.
 cp "$REPO/grant.sh" "$REPO/uninstall.sh" "$CONTENTS/Resources/"
 chmod +x "$CONTENTS/Resources/grant.sh" "$CONTENTS/Resources/uninstall.sh"
 rm -rf "$BIN_TMP"
 
-# 4. Ad-hoc sign (no Apple Developer ID needed; trust comes from building it yourself).
-echo "==> Ad-hoc signing"
-codesign --force --deep --sign - "$APP"
-codesign --verify --verbose=1 "$APP" 2>&1 | sed 's/^/    /' || true
+SIGNING_IDENTITY="${SIGNING_IDENTITY:-}"
+if [ -z "$SIGNING_IDENTITY" ]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q "C7B8919E415AD595AA4B8AE2E2C303AA9CA4D52F"; then
+    SIGNING_IDENTITY="C7B8919E415AD595AA4B8AE2E2C303AA9CA4D52F"
+  else
+    SIGNING_IDENTITY="-"
+  fi
+fi
+
+echo "==> Codesigning ($SIGNING_IDENTITY)"
+codesign --force --deep --sign "$SIGNING_IDENTITY" "$APP"
+codesign --verify --strict "$APP"
 
 echo ""
-echo "✅ Built $APP"
-echo "   Launch it:  open \"$APP\""
-echo "   For lid-closed-on-battery to actually work, run ./install.sh once to add the"
-echo "   passwordless grant (it explains exactly what it installs)."
+echo "Built and verified: $APP"

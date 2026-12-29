@@ -1,83 +1,66 @@
-// App.swift. Sleepless: a standalone menu-bar toggle that keeps the Mac running
-// with the lid closed (on battery, no external display) via `pmset disablesleep`.
-//
-// Mechanism (verified live on this machine; disablesleep is UNDOCUMENTED in
-// pmset(1) but real. It sets IORegistry "SleepDisabled" = Yes and disables
-// idle + Apple-menu + lid-close clamshell sleep):
-//   ON : sudo pmset -a disablesleep 1
-//   OFF: sudo pmset -a disablesleep 0
-//   READ (no root): pmset -g | grep -i SleepDisabled  (value 1 = ON; 0/absent = OFF)
-// The OFF/ON commands run passwordless via a tightly-scoped /etc/sudoers.d drop-in.
-// disablesleep is runtime-only and resets to 0 on reboot, and that reset is a
-// deliberate safety feature; the app does NOT auto re-arm.
-//
-// UI: clicking the menu-bar coffee cup opens a small native popover with an NSSwitch
-// toggle (the System-Settings control), a state caption, an auto-off timer, the
-// battery-floor slider, a Launch-at-login switch, and Quit. The menu-bar glyph also
-// shows state at a glance.
-//
-// The coffee-cup metaphor is literal: an EMPTY cup means the Mac sleeps normally, a
-// FULL cup means it is being kept awake (caffeinated), and a full cup with a small
-// dot means it is awake on battery with the auto-off safety net live.
-//
-// Three small, fail-safe features layer on top, none of which adds a daemon or
-// persists OS state (so "reboot resets it" still holds):
-//   1. Auto-off timer (1h / 2h) — a one-shot in-memory Timer that flips sleep back
-//      on when it fires. Dies on quit; nothing survives a reboot.
-//   2. Launch at login (SMAppService.mainApp) — OFF by default. The app always
-//      launches reading the TRUE system state, so a login launch can never
-//      re-enable disablesleep on its own.
-//   3. Low-Power-Mode auto-off — on battery, if Low Power Mode is on, Sleepless
-//      turns itself off. Same shape as the battery floor, evaluated on the same tick.
-//
-// Build (mirrors Nexus.app): Command Line Tools `swiftc`, NO Xcode project.
-//   swiftc -O -parse-as-library -target arm64-apple-macos26.0 -framework AppKit \
-//          -framework ServiceManagement
-//   File MUST be named App.swift and compiled -parse-as-library so the
-//   @main enum + @MainActor static main() entry is Swift-6 isolation-safe.
+// App.swift — Awake: Apple HIG two-layer menu-bar utility keeping a MacBook awake
+// with the lid closed via `pmset disablesleep`, with auto-off timer, battery cutoff,
+// Low Power Mode safety net, and Launch at Login.
 import AppKit
+import QuartzCore
 import ServiceManagement
+import SwiftUI
 
-// MARK: - Tunables
+// MARK: - Tunables & Domain Models
+
 private let pollInterval: TimeInterval = 60
-// Battery-floor config (user-adjustable via the popover slider; persisted in UserDefaults).
 private let floorKey = "batteryFloorPercent"
+private let legacySuiteName = "com.aboudjem.Sleepless"
 private let floorDefault = 15
 private let floorMin = 5
 private let floorMax = 50
 
-// MARK: - Menu-bar coffee glyph (native SF Symbols, MONOCHROME template — state by SHAPE)
-// macOS convention: a menu-bar extra is a template image (no colour) so it adapts to light/dark
-// bars and inverts on highlight. State is read from the SILHOUETTE, not colour. The old
-// empty-vs-filled cups looked near-identical at 16 px, so we switch the silhouette dramatically
-// with steam (a hot cup = awake):
-//   OFF   (sleeps normally)        = cup.and.saucer            cup resting on its saucer, NO steam (cold/asleep)
-//   ON    (kept awake, on power)   = cup.and.heat.waves.fill   hot cup with rising steam (awake)
-//   ARMED (kept awake, on battery) = cup.and.heat.waves.fill + a small dot (awake, safety net live)
-// The no-steam → steam change reads instantly even at 16 px; the armed dot is the only extra
-// mark. All template (monochrome) — SF Symbols only, no hand-drawn paths.
-enum SleepGlyph {
+enum SleepGlyph: Equatable {
     case off
     case on
     case armed
 }
 
+enum AutoOffPreset: Int, CaseIterable, Identifiable {
+    case off = 0
+    case oneHour = 60
+    case twoHours = 120
+    case fourHours = 240
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .oneHour: return "1h"
+        case .twoHours: return "2h"
+        case .fourHours: return "4h"
+        }
+    }
+}
+
+private enum ToggleResult: Equatable {
+    case ok
+    case grantMissing
+    case failed(String)
+}
+
 private func makeCupGlyph(_ glyph: SleepGlyph) -> NSImage {
     let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular).applying(.init(scale: .medium))
     let name = (glyph == .off) ? "cup.and.saucer" : "cup.and.heat.waves.fill"
-    let base = NSImage(systemSymbolName: name, accessibilityDescription: "Sleepless")?
+    let base = NSImage(systemSymbolName: name, accessibilityDescription: "Awake")?
         .withSymbolConfiguration(cfg)
-        ?? NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "Sleepless")
+        ?? NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "Awake")
         ?? NSImage()
 
     guard glyph == .armed else {
         base.isTemplate = true
         return base
     }
-    // ARMED: full steaming cup + a small filled dot top-right (the "auto-off safety net is live"
-    // mark). Drawn in template black so it tints + inverts with the menu bar exactly like the cup.
     let size = base.size
-    guard size.width > 0, size.height > 0 else { base.isTemplate = true; return base }
+    guard size.width > 0, size.height > 0 else {
+        base.isTemplate = true
+        return base
+    }
     let composed = NSImage(size: size)
     composed.lockFocus()
     base.draw(in: NSRect(origin: .zero, size: size))
@@ -90,380 +73,170 @@ private func makeCupGlyph(_ glyph: SleepGlyph) -> NSImage {
     return composed
 }
 
-// Flipped container so popover content lays out top-down with simple frames.
-private final class FlippedView: NSView { override var isFlipped: Bool { true } }
-
-// Brand accent (2026 "Liquid Glass" redesign): indigo -> violet -> fuchsia. The
-// violet mid-tone is the single accent the popover uses to communicate the
-// privileged "awake" state, matching the app icon's gradient mid-stop. These are
-// the only hard-coded colours; everything else stays on system semantic colours so
-// the panel still reads as a first-party control.
-private let brandAccent = NSColor(srgbRed: 139/255.0, green: 92/255.0, blue: 246/255.0, alpha: 1)   // #8B5CF6 violet
-private let brandAccentSoft = NSColor(srgbRed: 167/255.0, green: 139/255.0, blue: 250/255.0, alpha: 1) // #A78BFA
-
-// Frosted-glass popover backing: a flipped NSVisualEffectView so content still
-// lays out top-down while the panel gets a translucent, blurred material that
-// samples the desktop/windows behind it (system light/dark aware). On macOS 26 the
-// .popover material renders as the system Liquid Glass automatically; we deliberately
-// keep this native (no hand-rolled tint on the surface) so a sudo-touching panel
-// stays visually first-party. Colour lives on the controls, never the surface.
-private final class GlassView: NSVisualEffectView { override var isFlipped: Bool { true } }
-
-// Inset grouping "card" (System Settings rhythm): a flipped, layer-backed container
-// with a subtle, appearance-adaptive fill, a hairline border, and continuous-corner
-// rounding. When `active`, the card carries a faint brand-violet wash + a violet
-// hairline so the privileged "kept awake" state is unmistakable at a glance in the
-// accent colour (Apple's "tint elements, not surfaces" model). Re-resolved on
-// light/dark changes and on state changes via updateLayer.
-private final class CardView: NSView {
-    var active = false { didSet { if active != oldValue { needsDisplay = true } } }
-    override var isFlipped: Bool { true }
-    override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() {
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        if active {
-            layer?.backgroundColor = brandAccent.withAlphaComponent(dark ? 0.18 : 0.10).cgColor
-            layer?.borderColor = brandAccent.withAlphaComponent(dark ? 0.60 : 0.45).cgColor
-            layer?.borderWidth = 1
-        } else {
-            layer?.backgroundColor = (dark ? NSColor.white.withAlphaComponent(0.06)
-                                           : NSColor.black.withAlphaComponent(0.045)).cgColor
-            layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.08)
-                                       : NSColor.black.withAlphaComponent(0.06)).cgColor
-            layer?.borderWidth = 1
-        }
-        layer?.cornerRadius = 11
-        layer?.cornerCurve = .continuous
-    }
-}
+// MARK: - ViewModel
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var statusItem: NSStatusItem!
-    private var timer: Timer?
-    private let onGlyph = makeCupGlyph(.on)
-    private let offGlyph = makeCupGlyph(.off)
-    private let armedGlyph = makeCupGlyph(.armed)
+final class AwakeViewModel: ObservableObject {
+    @Published var isOn: Bool = false
+    @Published var isArmedOnBattery: Bool = false
+    @Published var batteryPercent: Int = 100
+    @Published var batteryFloorPercent: Int = floorDefault
+    @Published var autoOffPreset: AutoOffPreset = .off
+    @Published var countdownText: String? = nil
+    @Published var launchAtLogin: Bool = false
+    @Published var isSettingsOpen: Bool = false
+    @Published var isHoveringMainCard: Bool = false
+    @Published var isHoveringQuit: Bool = false
 
-    // Popover UI
-    private let popover = NSPopover()
-    private var toggleSwitch: NSSwitch!
-    private var mainCard: CardView!         // group-1 card; gets the brand-violet wash when awake
-    private var headerMark: NSImageView!    // header coffee mark; tints violet when awake
-    private var captionLabel: NSTextField!
-    private var floorValueLabel: NSTextField!
-    private var floorSlider: NSSlider!
-    private var autoOffControl: NSSegmentedControl!
-    private var countdownLabel: NSTextField!
-    private var loginSwitch: NSSwitch!
-    private var clickMonitor: Any?
-    private var batteryFloorPercent = floorDefault
-    private var isOn = false
-    private var userForcedOn = false   // user deliberately turned it on; honor over the Low Power Mode auto-off (the hard battery floor still wins)
+    var onGlyphChanged: ((SleepGlyph, String) -> Void)?
 
-    // Auto-off timer (in-memory; dies on quit, never survives a reboot)
-    private var autoOffMinutes = 0           // 0 = none (stay on until off), 60, or 120
-    private var keepAwakeTimer: Timer?       // one-shot: flips sleep back on when it fires
-    private var countdownTicker: Timer?      // 1 Hz label refresh, only while the popover is open
+    private var userForcedOn: Bool = false
+    private var keepAwakeTimer: Timer?
+    private var countdownTicker: Timer?
+    private var pollTimer: Timer?
     private var timerEndDate: Date?
+    private var isPopoverOpen: Bool = false
 
-    private let popoverWidth: CGFloat = 320
-    private let popoverHeight: CGFloat = 432
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-        batteryFloorPercent = min(max((UserDefaults.standard.object(forKey: floorKey) as? Int) ?? floorDefault, floorMin), floorMax)
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = statusItem.button {
-            button.image = offGlyph
-            button.action = #selector(statusClicked)
-            button.target = self
+    init() {
+        let saved = UserDefaults.standard.object(forKey: floorKey) as? Int
+            ?? UserDefaults(suiteName: legacySuiteName)?.object(forKey: floorKey) as? Int
+            ?? floorDefault
+        let clamped = min(max(saved, floorMin), floorMax)
+        batteryFloorPercent = clamped
+        if UserDefaults.standard.object(forKey: floorKey) == nil {
+            UserDefaults.standard.set(clamped, forKey: floorKey)
         }
-        popover.behavior = .applicationDefined   // app-managed dismissal (no transient close/reopen flicker)
-        popover.animates = true
-        popover.contentSize = NSSize(width: popoverWidth, height: popoverHeight)
-        popover.contentViewController = makeContentController()
-
-        refresh()   // reflect TRUE system state on launch (never a stale assumption)
-        timer = Timer.scheduledTimer(timeInterval: pollInterval, target: self,
-                                     selector: #selector(poll), userInfo: nil, repeats: true)
+        launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    // MARK: - Popover content (native NSSwitch toggle, macOS-aligned)
-    private func makeContentController() -> NSViewController {
-        let W = popoverWidth, pad: CGFloat = 16
-        let contentW = W - pad * 2
-        let ci: CGFloat = 12                 // card inner padding
-        let cw = contentW - ci * 2           // card inner content width
-
-        // Standard system popover material: untinted, no forced emphasis, so it reads
-        // as a first-party control (like the Wi-Fi / Sound / Battery popovers), not a
-        // themed panel. NSPopover supplies its own corner, shadow, and arrow.
-        let root = GlassView(frame: NSRect(x: 0, y: 0, width: W, height: popoverHeight))
-        root.material = .popover
-        root.blendingMode = .behindWindow
-        root.state = .followsWindowActiveState
-
-        // Header: small coffee mark + "Sleepless" (quiet system glyph, not a branded logo).
-        // The mark tints to the brand violet while the Mac is kept awake.
-        let mark = NSImageView(frame: NSRect(x: pad, y: 14, width: 18, height: 18))
-        let headerCup = makeCupGlyph(.on); headerCup.isTemplate = true
-        mark.image = headerCup
-        mark.contentTintColor = .labelColor
-        root.addSubview(mark)
-        headerMark = mark
-        let title = makeLabel("Sleepless", font: .systemFont(ofSize: 14, weight: .semibold), color: .labelColor)
-        title.frame = NSRect(x: pad + 24, y: 14, width: contentW - 24, height: 20)
-        root.addSubview(title)
-
-        // Grouped inset cards (System Settings rhythm) replace per-row hairline separators.
-        func makeCard(_ rect: NSRect) -> CardView {
-            let c = CardView(frame: rect)
-            c.wantsLayer = true
-            root.addSubview(c)
-            return c
+    func startMonitoring() {
+        refresh()
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
         }
-        let swProto = NSSwitch().intrinsicContentSize
-        let swW = swProto.width > 0 ? swProto.width : 38
-        let swH = swProto.height > 0 ? swProto.height : 21
-
-        // GROUP 1 — main switch + state caption
-        let g1y: CGFloat = 46, g1h: CGFloat = 84
-        let g1 = makeCard(NSRect(x: pad, y: g1y, width: contentW, height: g1h))
-        mainCard = g1
-        let rowLabel = makeLabel("Keep awake with lid closed", font: .systemFont(ofSize: 13), color: .labelColor)
-        rowLabel.frame = NSRect(x: ci, y: ci, width: cw - swW - 8, height: 22)
-        g1.addSubview(rowLabel)
-        toggleSwitch = NSSwitch()
-        toggleSwitch.target = self
-        toggleSwitch.action = #selector(switchToggled(_:))
-        toggleSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + (22 - swH) / 2, width: swW, height: swH)
-        g1.addSubview(toggleSwitch)
-        captionLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
-        captionLabel.frame = NSRect(x: ci, y: ci + 30, width: cw, height: 32)
-        captionLabel.usesSingleLineMode = false
-        captionLabel.lineBreakMode = .byWordWrapping
-        captionLabel.maximumNumberOfLines = 2
-        captionLabel.cell?.wraps = true
-        g1.addSubview(captionLabel)
-
-        // GROUP 2 — auto-off timer (label + segmented [Off | 1h | 2h] + countdown)
-        let g2y = g1y + g1h + 12, g2h: CGFloat = 78
-        let g2 = makeCard(NSRect(x: pad, y: g2y, width: contentW, height: g2h))
-        let timerLabel = makeLabel("Auto-off timer", font: .systemFont(ofSize: 13), color: .labelColor)
-        timerLabel.frame = NSRect(x: ci, y: ci + 3, width: 110, height: 22)
-        g2.addSubview(timerLabel)
-        autoOffControl = NSSegmentedControl(labels: ["Off", "1h", "2h"],
-                                            trackingMode: .selectOne,
-                                            target: self, action: #selector(autoOffChanged(_:)))
-        autoOffControl.selectedSegment = 0
-        autoOffControl.controlSize = .regular
-        autoOffControl.segmentStyle = .automatic
-        autoOffControl.sizeToFit()
-        let segSize = autoOffControl.frame.size
-        let segW = segSize.width > 0 ? segSize.width : 150
-        autoOffControl.frame = NSRect(x: contentW - ci - segW, y: ci, width: segW, height: max(segSize.height, 24))
-        g2.addSubview(autoOffControl)
-        countdownLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
-        countdownLabel.frame = NSRect(x: ci, y: ci + 36, width: cw, height: 16)
-        g2.addSubview(countdownLabel)
-
-        // GROUP 3 — battery-floor (label + value + slider + min/max hints)
-        let g3y = g2y + g2h + 12, g3h: CGFloat = 92
-        let g3 = makeCard(NSRect(x: pad, y: g3y, width: contentW, height: g3h))
-        let floorLabel = makeLabel("Auto-off at low battery", font: .systemFont(ofSize: 13), color: .labelColor)
-        floorLabel.frame = NSRect(x: ci, y: ci, width: cw - 54, height: 18)
-        g3.addSubview(floorLabel)
-        floorValueLabel = makeLabel("\(batteryFloorPercent)%", font: .systemFont(ofSize: 13, weight: .semibold), color: .secondaryLabelColor)
-        floorValueLabel.alignment = .right
-        floorValueLabel.frame = NSRect(x: contentW - ci - 54, y: ci, width: 54, height: 18)
-        g3.addSubview(floorValueLabel)
-        floorSlider = NSSlider(value: Double(batteryFloorPercent), minValue: Double(floorMin), maxValue: Double(floorMax),
-                               target: self, action: #selector(floorSliderChanged(_:)))
-        floorSlider.isContinuous = true          // live update while dragging
-        floorSlider.controlSize = .regular
-        floorSlider.frame = NSRect(x: ci, y: ci + 26, width: cw, height: 20)
-        g3.addSubview(floorSlider)
-        let minHint = makeLabel("\(floorMin)%", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor)
-        minHint.frame = NSRect(x: ci, y: ci + 50, width: 34, height: 13)
-        g3.addSubview(minHint)
-        let maxHint = makeLabel("\(floorMax)%", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor)
-        maxHint.alignment = .right
-        maxHint.frame = NSRect(x: contentW - ci - 34, y: ci + 50, width: 34, height: 13)
-        g3.addSubview(maxHint)
-
-        // GROUP 4 — launch at login (off by default; never auto-enables sleep prevention)
-        let g4y = g3y + g3h + 12, g4h: CGFloat = 46
-        let g4 = makeCard(NSRect(x: pad, y: g4y, width: contentW, height: g4h))
-        let loginLabel = makeLabel("Launch at login", font: .systemFont(ofSize: 13), color: .labelColor)
-        loginLabel.frame = NSRect(x: ci, y: ci, width: cw - swW - 8, height: 22)
-        g4.addSubview(loginLabel)
-        loginSwitch = NSSwitch()
-        loginSwitch.target = self
-        loginSwitch.action = #selector(loginToggled(_:))
-        loginSwitch.state = loginItemEnabled() ? .on : .off
-        loginSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + (22 - swH) / 2, width: swW, height: swH)
-        g4.addSubview(loginSwitch)
-
-        // Footer — Quit (separated by space, not a hairline)
-        let quit = NSButton(title: "Quit Sleepless", target: self, action: #selector(quit))
-        quit.controlSize = .regular
-        quit.bezelStyle = .rounded
-        quit.sizeToFit()
-        let qs = quit.frame.size
-        quit.frame = NSRect(x: W - pad - qs.width, y: g4y + g4h + 12, width: qs.width, height: qs.height)
-        root.addSubview(quit)
-
-        let vc = NSViewController()
-        vc.view = root
-        return vc
     }
 
-    private func makeLabel(_ s: String, font: NSFont, color: NSColor) -> NSTextField {
-        let t = NSTextField(labelWithString: s)
-        t.font = font
-        t.textColor = color
-        t.isEditable = false
-        t.isBordered = false
-        t.drawsBackground = false
-        return t
+    func stopMonitoring() {
+        pollTimer?.invalidate(); pollTimer = nil
+        cancelKeepAwakeTimer()
     }
 
-    // MARK: - Click the menu-bar cup to open/close the popover
-    @objc private func statusClicked() {
-        if popover.isShown { closePopover() } else { openPopover() }
-    }
-
-    private func openPopover() {
-        refresh()                              // sync switch/caption to TRUE state before showing
-        loginSwitch?.state = loginItemEnabled() ? .on : .off
-        guard let button = statusItem.button else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+    func popoverOpened() {
+        isPopoverOpen = true
+        refresh()
+        launchAtLogin = SMAppService.mainApp.status == .enabled
         if keepAwakeTimer != nil { startCountdownTicker() }
-        updateCountdownLabel()
-        // Close when the user clicks anywhere outside the app (status bar, another app, desktop).
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closePopover()
-        }
+        updateCountdownText()
     }
 
-    private func closePopover() {
-        popover.performClose(nil)
-        countdownTicker?.invalidate(); countdownTicker = nil   // stop the 1 Hz label refresh (keep-awake timer keeps running)
-        if let monitor = clickMonitor { NSEvent.removeMonitor(monitor); clickMonitor = nil }
+    func popoverClosed() {
+        isPopoverOpen = false
+        countdownTicker?.invalidate(); countdownTicker = nil
+        isSettingsOpen = false
+        isHoveringMainCard = false
+        isHoveringQuit = false
     }
 
-    @objc private func switchToggled(_ sender: NSSwitch) {
-        if performToggle(wantOn: sender.state == .on) {
-            sender.state = .off   // setup needed / failed: reflect reality (performToggle notified)
-        }
+    var statusColor: Color {
+        guard isOn else { return .secondary }
+        return isArmedOnBattery ? .orange : .green
     }
 
-    // Core keep-awake toggle, decoupled from the UI sender. Returns true ONLY when the user
-    // must act (the passwordless grant is missing and setup did not complete) so the caller can
-    // reflect OFF. The decision to prompt is made on the REAL sudo result (see setDisableSleep),
-    // never by re-reading SleepDisabled: a successful sudo means the command ran, even if a
-    // safety net (Low Power Mode / battery floor) legitimately turns sleep back on afterwards —
-    // which must NOT be mistaken for "permission missing" and trigger a password prompt. This
-    // unobservable, state-proxy decision is what made earlier releases re-prompt spuriously.
-    @discardableResult
-    private func performToggle(wantOn: Bool) -> Bool {
+    var statusText: String {
+        guard isOn else { return "Off" }
+        if isSettingsOpen, let cd = countdownText { return "Awake · \(cd)" }
+        if isArmedOnBattery { return "Awake · \(batteryPercent)% battery" }
+        return "Awake · On power"
+    }
+
+    var mainSubtitle: String {
+        if !isOn { return "Lid closed" }
+        if isArmedOnBattery { return "Lid closed · Cutoff \(batteryFloorPercent)%" }
+        return "Lid closed · Active"
+    }
+
+    func setKeepAwake(_ wantOn: Bool) {
         var result = setDisableSleep(wantOn)
-        // Only a genuinely MISSING grant warrants the one-time native-auth setup. A successful
-        // sudo (.ok) — or any other failure — never re-prompts here.
         if wantOn, result == .grantMissing {
             if installGrantViaAuth() { result = setDisableSleep(true) }
             if result != .ok {
-                notify("Couldn't keep awake. The permission isn't set up yet.")
-                return true
+                notify("Couldn't keep awake. Permission isn't set up yet.")
+                refresh()
+                return
             }
         }
-        // A deliberate, successful turn-on wins over the Low Power Mode auto-off (hard floor still wins).
         userForcedOn = wantOn && result == .ok
-        refresh()                              // applies UI + safety nets; switch reflects reality
-        if isOn, autoOffMinutes > 0 { startKeepAwakeTimer(minutes: autoOffMinutes) }
-        return false
-    }
-
-    // Install the one-time scoped grant via a SINGLE native macOS authorization (the
-    // standard Touch ID / password sheet) — no Terminal. Runs the bundled, audited
-    // grant.sh as root through osascript's "with administrator privileges"; grant.sh is
-    // root-aware so it writes the sudoers drop-in directly with no inner sudo prompt.
-    // Returns true once the passwordless grant is in place; after that the app never asks again.
-    @discardableResult
-    private func installGrantViaAuth() -> Bool {
-        let intro = NSAlert()
-        intro.alertStyle = .informational
-        intro.messageText = "Enable keeping your Mac awake"
-        intro.informativeText = "Sleepless flips a protected macOS setting (pmset disablesleep), so it needs your permission once. macOS will ask you to authenticate (Touch ID or your password). After that the switch works instantly, with no more prompts."
-        intro.addButton(withTitle: "Enable")
-        intro.addButton(withTitle: "Not now")
-        NSApp.activate(ignoringOtherApps: true)
-        guard intro.runModal() == .alertFirstButtonReturn else { return false }
-
-        guard let res = Bundle.main.resourcePath else { return false }
-        let grant = res + "/grant.sh"
-        // Pass the REAL user: under the native auth sheet grant.sh runs as root with
-        // SUDO_USER unset, so without this the grant would be written for "root" (useless).
-        let shellCmd = "SLEEPLESS_USER='\(NSUserName())' /bin/bash '\(grant)' --yes"
-        // escape for an AppleScript string literal, then run with one native auth sheet
-        let escaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let osa = "do shell script \"\(escaped)\" with administrator privileges"
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", osa]
-        proc.standardOutput = Pipe(); proc.standardError = Pipe()
-        do { try proc.run(); proc.waitUntilExit() }
-        catch { notify("Couldn't start the one-time setup."); return false }
-        if proc.terminationStatus == 0 { return true }   // grant.sh installed the rule successfully
-        if proc.terminationStatus != 128 {               // 128 = user cancelled the auth sheet
-            notify("Setup didn't complete. Try again, or run grant.sh from the app bundle.")
+        refresh()
+        if isOn, autoOffPreset != .off {
+            startKeepAwakeTimer(minutes: autoOffPreset.rawValue)
         }
-        return false
     }
 
-    // A brief, subtle pulse on the menu-bar glyph whenever the state (and thus the cup
-    // shape) changes, so the change is noticeable. Opacity-only: no layer geometry is
-    // mutated, so it can't shift the status item on any macOS version.
-    private func pulseStatusItem() {
-        guard let b = statusItem.button else { return }
-        b.wantsLayer = true
-        let pulse = CABasicAnimation(keyPath: "opacity")
-        pulse.fromValue = 0.3
-        pulse.toValue = 1.0
-        pulse.duration = 0.34
-        pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        b.layer?.add(pulse, forKey: "statePulse")
-    }
-
-    @objc private func poll() { refresh() }
-
-    // MARK: - Auto-off timer (Feature 1)
-    @objc private func autoOffChanged(_ sender: NSSegmentedControl) {
-        switch sender.selectedSegment {
-        case 1: autoOffMinutes = 60
-        case 2: autoOffMinutes = 120
-        default: autoOffMinutes = 0
-        }
-        if isOn, autoOffMinutes > 0 {
-            startKeepAwakeTimer(minutes: autoOffMinutes)
+    func selectAutoOff(_ preset: AutoOffPreset) {
+        autoOffPreset = preset
+        if isOn, preset != .off {
+            startKeepAwakeTimer(minutes: preset.rawValue)
         } else {
             cancelKeepAwakeTimer()
-            updateCountdownLabel()
+            updateCountdownText()
         }
+    }
+
+    func setBatteryFloor(_ percent: Int) {
+        let clamped = min(max(percent, floorMin), floorMax)
+        if clamped != batteryFloorPercent {
+            batteryFloorPercent = clamped
+            UserDefaults.standard.set(clamped, forKey: floorKey)
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+        } catch {
+            NSLog("Awake: login item update failed: %@", error.localizedDescription)
+            notify("Couldn't update Launch at Login.")
+        }
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func refresh() {
+        let on = readSleepDisabled()
+        applyState(on: on)
+        if on { enforceSafetyNets() }
+    }
+
+    private func applyState(on: Bool) {
+        isOn = on
+        if !on { cancelKeepAwakeTimer() }
+        let batt = batteryStatus()
+        batteryPercent = batt.percent
+        isArmedOnBattery = on && batt.onBattery && batt.discharging
+        let glyph: SleepGlyph = on ? (isArmedOnBattery ? .armed : .on) : .off
+        let tip: String
+        if on {
+            tip = isArmedOnBattery
+                ? "Awake: on (battery). Cutoff at \(batteryFloorPercent)% or Low Power Mode."
+                : "Awake: on. Stays awake with lid closed."
+        } else {
+            tip = "Awake: off."
+        }
+        onGlyphChanged?(glyph, tip)
+        updateCountdownText()
     }
 
     private func startKeepAwakeTimer(minutes: Int) {
         cancelKeepAwakeTimer()
-        guard minutes > 0, isOn else { updateCountdownLabel(); return }
+        guard minutes > 0, isOn else { updateCountdownText(); return }
         let seconds = TimeInterval(minutes * 60)
         timerEndDate = Date().addingTimeInterval(seconds)
-        keepAwakeTimer = Timer.scheduledTimer(timeInterval: seconds, target: self,
-                                              selector: #selector(keepAwakeTimerFired), userInfo: nil, repeats: false)
-        if popover.isShown { startCountdownTicker() }
-        updateCountdownLabel()
+        keepAwakeTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.keepAwakeTimerFired() }
+        }
+        if isPopoverOpen { startCountdownTicker() }
+        updateCountdownText()
     }
 
     private func cancelKeepAwakeTimer() {
@@ -472,128 +245,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timerEndDate = nil
     }
 
-    @objc private func keepAwakeTimerFired() {
+    private func keepAwakeTimerFired() {
         setDisableSleep(false)
         cancelKeepAwakeTimer()
-        autoOffMinutes = 0
-        autoOffControl?.selectedSegment = 0
-        applyUI(on: readSleepDisabled())
-        notify("Auto-off timer ended. Sleepless turned off.")
+        autoOffPreset = .off
+        applyState(on: readSleepDisabled())
+        notify("Auto-off timer ended. Awake turned off.")
     }
 
     private func startCountdownTicker() {
         countdownTicker?.invalidate()
-        countdownTicker = Timer.scheduledTimer(timeInterval: 1, target: self,
-                                               selector: #selector(countdownTick), userInfo: nil, repeats: true)
+        countdownTicker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.updateCountdownText() }
+        }
     }
 
-    @objc private func countdownTick() { updateCountdownLabel() }
-
-    private func updateCountdownLabel() {
-        guard let end = timerEndDate, isOn else { countdownLabel?.stringValue = ""; return }
+    private func updateCountdownText() {
+        guard let end = timerEndDate, isOn else {
+            if countdownText != nil { countdownText = nil }
+            return
+        }
         let remaining = Int(end.timeIntervalSinceNow.rounded())
-        guard remaining > 0 else { countdownLabel?.stringValue = ""; return }
+        guard remaining > 0 else {
+            if countdownText != nil { countdownText = nil }
+            return
+        }
         let h = remaining / 3600, m = (remaining % 3600) / 60, s = remaining % 60
-        let t = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
-        countdownLabel?.stringValue = "Auto-off in \(t)"
+        countdownText = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 
-    // MARK: - Launch at login (Feature 2) — OFF by default; never re-enables sleep prevention
-    @objc private func loginToggled(_ sender: NSSwitch) {
-        do {
-            if sender.state == .on { try SMAppService.mainApp.register() }
-            else { try SMAppService.mainApp.unregister() }
-        } catch {
-            NSLog("Sleepless: login item update failed: %@", error.localizedDescription)
-            notify("Couldn't update Launch at login.")
+    private func enforceSafetyNets() {
+        let batt = batteryStatus()
+        batteryPercent = batt.percent
+        guard batt.onBattery, batt.discharging else { return }
+        if batt.percent <= batteryFloorPercent {
+            setDisableSleep(false)
+            userForcedOn = false
+            applyState(on: readSleepDisabled())
+            notify("Battery low (\(batt.percent)%). Awake turned off.")
+            return
         }
-        sender.state = loginItemEnabled() ? .on : .off
-    }
-
-    private func loginItemEnabled() -> Bool { SMAppService.mainApp.status == .enabled }
-
-    // MARK: - Core state sync
-    @objc private func refresh() {
-        let on = readSleepDisabled()
-        applyUI(on: on)
-        if on { enforceSafetyNets() }
-    }
-
-    private func applyUI(on: Bool) {
-        isOn = on
-        if !on { cancelKeepAwakeTimer() }   // going OFF clears any countdown/timer
-        // ARMED = kept awake while actively discharging on battery, so the
-        // auto-off safety net is live. Distinct menu-bar glyph (cup + dot).
-        var armed = false
-        if on {
-            let (onBattery, discharging, _) = batteryStatus()
-            armed = onBattery && discharging
+        if ProcessInfo.processInfo.isLowPowerModeEnabled && !userForcedOn {
+            setDisableSleep(false)
+            applyState(on: readSleepDisabled())
+            notify("Low Power Mode on. Awake turned off.")
         }
-        if let button = statusItem.button {
-            let newImage = on ? (armed ? armedGlyph : onGlyph) : offGlyph
-            if button.image !== newImage {   // state (cup shape) changed -> swap + pulse
-                button.image = newImage
-                pulseStatusItem()
-            }
-            button.toolTip = on
-                ? (armed
-                    ? "Sleepless: on (battery). Auto-off at \(batteryFloorPercent)% or in Low Power Mode."
-                    : "Sleepless: on. Stays awake with the lid closed.")
-                : "Sleepless: off. Sleeps normally."
-        }
-        toggleSwitch?.state = on ? .on : .off
-        // Brand-violet accent communicates the privileged "awake" state at a glance.
-        mainCard?.active = on
-        headerMark?.contentTintColor = on ? brandAccentSoft : .labelColor
-        renderText()
-        updateCountdownLabel()
     }
-
-    // Update text labels only (no pmset subprocess; safe to call on every slider tick).
-    private func renderText() {
-        floorValueLabel?.stringValue = "\(batteryFloorPercent)%"
-        captionLabel?.stringValue = isOn
-            ? "Stays awake when the lid is closed. Turns off at \(batteryFloorPercent)% battery or in Low Power Mode."
-            : "Sleeps normally when you close the lid."
-    }
-
-    @objc private func floorSliderChanged(_ sender: NSSlider) {
-        let v = min(max(Int(sender.doubleValue.rounded()), floorMin), floorMax)
-        if v != batteryFloorPercent {
-            batteryFloorPercent = v
-            UserDefaults.standard.set(v, forKey: floorKey)
-        }
-        renderText()
-    }
-
-    // Result of the privileged keep-awake toggle, based on sudo's REAL exit status — not on a
-    // second, independent state read. `.ok` = the command ran; `.grantMissing` = the passwordless
-    // sudoers grant isn't installed (sudo -n refused), the one case that warrants setup; `.failed`
-    // = any other error. Using sudo's own result (instead of re-reading SleepDisabled) is the fix:
-    // a safety net flipping sleep back on must never look like "permission missing" and re-prompt.
-    private enum ToggleResult: Equatable { case ok, grantMissing, failed(String) }
 
     @discardableResult
     private func setDisableSleep(_ on: Bool) -> ToggleResult {
-        // sudo -n: never prompt (GUI app has no TTY). The exact argument vector matches the
-        // NOPASSWD sudoers grant, so this runs without a password.
         let (exit, _, err) = runPrivileged(["-n", "/usr/bin/pmset", "-a", "disablesleep", on ? "1" : "0"])
-        let result: ToggleResult
-        if exit == 0 {
-            result = .ok
-        } else if err.range(of: "a password is required", options: .caseInsensitive) != nil
-               || err.range(of: "not allowed", options: .caseInsensitive) != nil
-               || err.range(of: "may not run", options: .caseInsensitive) != nil {
-            result = .grantMissing   // grant absent/removed -> sudo -n refused to run passwordless
-        } else {
-            result = .failed(err.isEmpty ? "exit \(exit)" : err.trimmingCharacters(in: .whitespacesAndNewlines))
+        if exit == 0 { return .ok }
+        if err.range(of: "a password is required", options: .caseInsensitive) != nil
+            || err.range(of: "not allowed", options: .caseInsensitive) != nil
+            || err.range(of: "may not run", options: .caseInsensitive) != nil {
+            return .grantMissing
         }
-        return result
+        return .failed(err.isEmpty ? "exit \(exit)" : err.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    // Run a privileged command via sudo, capturing exit status + stderr (which the generic
-    // runCapture discards). stdin is /dev/null so a GUI process with no controlling TTY can
-    // never block on a prompt. This is what lets the app KNOW whether its own toggle worked.
+    @discardableResult
+    private func installGrantViaAuth() -> Bool {
+        let intro = NSAlert()
+        intro.alertStyle = .informational
+        intro.messageText = "Enable Awake"
+        intro.informativeText = "Awake changes a protected macOS setting (pmset disablesleep) and needs your permission once. Authenticate with Touch ID or your password; after that the toggle works without prompts."
+        intro.addButton(withTitle: "Enable")
+        intro.addButton(withTitle: "Not Now")
+        NSApp.activate(ignoringOtherApps: true)
+        guard intro.runModal() == .alertFirstButtonReturn else { return false }
+
+        guard let res = Bundle.main.resourcePath else { return false }
+        let grant = res + "/grant.sh"
+        let shellCmd = "AWAKE_USER='\(NSUserName())' /bin/bash '\(grant)' --yes"
+        let escaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let osa = "do shell script \"\(escaped)\" with administrator privileges"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", osa]
+        proc.standardOutput = Pipe(); proc.standardError = Pipe()
+        do { try proc.run(); proc.waitUntilExit() }
+        catch { notify("Couldn't start setup."); return false }
+        if proc.terminationStatus == 0 { return true }
+        if proc.terminationStatus != 128 {
+            notify("Setup didn't complete. Try again or run grant.sh.")
+        }
+        return false
+    }
+
     private func runPrivileged(_ args: [String]) -> (exit: Int32, out: String, err: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
@@ -608,7 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         process.standardInput = FileHandle.nullDevice
         do { try process.run() }
         catch {
-            NSLog("Sleepless: failed to launch sudo: %@", error.localizedDescription)
+            NSLog("Awake: failed to launch sudo: %@", error.localizedDescription)
             return (-1, "", "launch failed: \(error.localizedDescription)")
         }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
@@ -619,26 +358,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 String(data: errData, encoding: .utf8) ?? "")
     }
 
-    // MARK: - Battery + Low-Power-Mode safety nets (silent; no extra UI) — Feature 3
-    private func enforceSafetyNets() {
-        let (onBattery, discharging, percent) = batteryStatus()
-        guard onBattery, discharging else { return }
-        // Hard battery floor ALWAYS wins, even over a deliberate turn-on: never drain to empty.
-        if percent <= batteryFloorPercent {
-            setDisableSleep(false); userForcedOn = false
-            applyUI(on: readSleepDisabled())
-            notify("Battery low (\(percent)%). Sleepless turned off.")
-            return
-        }
-        // Low Power Mode auto-off, UNLESS the user deliberately chose to keep awake this session.
-        if ProcessInfo.processInfo.isLowPowerModeEnabled && !userForcedOn {
-            setDisableSleep(false)
-            applyUI(on: readSleepDisabled())
-            notify("Low Power Mode on. Sleepless turned off.")
-        }
-    }
-
-    // MARK: - Readers (no root needed)
     private func readSleepDisabled() -> Bool {
         let out = runCapture("/usr/bin/pmset", ["-g"])
         for line in out.split(whereSeparator: { $0 == "\n" }) {
@@ -647,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let last = toks.last { return last == "1" }
             }
         }
-        return false   // line absent -> OFF
+        return false
     }
 
     private func batteryStatus() -> (onBattery: Bool, discharging: Bool, percent: Int) {
@@ -661,13 +380,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return (onBattery, discharging, percent)
     }
 
-    // MARK: - Notification (mirrors Nexus' osascript approach)
     private func notify(_ message: String) {
-        let script = "display notification \"\(message)\" with title \"Sleepless\" sound name \"Tink\""
+        let safe = message.replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "display notification \"\(safe)\" with title \"Awake\" sound name \"Tink\""
         _ = runCapture("/usr/bin/osascript", ["-e", script])
     }
 
-    // MARK: - Process runner (explicit PATH/HOME; captures stdout)
     @discardableResult
     private func runCapture(_ launchPath: String, _ args: [String]) -> String {
         let process = Process()
@@ -681,17 +399,535 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         process.standardOutput = pipe
         process.standardError = Pipe()
         do { try process.run() }
-        catch { NSLog("Sleepless: failed to launch %@: %@", launchPath, error.localizedDescription); return "" }
+        catch { NSLog("Awake: failed to launch %@: %@", launchPath, error.localizedDescription); return "" }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return String(data: data, encoding: .utf8) ?? ""
     }
-
-    @objc private func quit() { NSApp.terminate(nil) }
 }
 
+// MARK: - Apple HIG Control-Layer Liquid Glass Helpers (Folder Link Style)
+
+@available(macOS 26.0, *)
+private struct NativeControlGlass: NSViewRepresentable {
+    var cornerRadius: CGFloat
+
+    func makeNSView(context: Context) -> NSGlassEffectView {
+        let v = NSGlassEffectView()
+        v.style = .regular
+        v.cornerRadius = cornerRadius
+        if #available(macOS 27.0, *) { v.effectIsInteractive = true }
+        return v
+    }
+
+    func updateNSView(_ v: NSGlassEffectView, context: Context) {
+        v.cornerRadius = cornerRadius
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func controlGlassCapsule(height: CGFloat = 28, tint: Color? = nil) -> some View {
+        if let tint {
+            background(tint, in: Capsule())
+        } else if #available(macOS 26.0, *) {
+            background {
+                ZStack {
+                    Capsule().fill(Color.primary.opacity(0.05))
+                    NativeControlGlass(cornerRadius: height / 2)
+                }.allowsHitTesting(false)
+            }
+        } else {
+            background(Color.primary.opacity(0.08), in: Capsule())
+        }
+    }
+
+    @ViewBuilder
+    func controlGlassCircle(size: CGFloat = 28, tint: Color? = nil) -> some View {
+        if let tint {
+            background(tint, in: Circle())
+        } else if #available(macOS 26.0, *) {
+            background {
+                ZStack {
+                    Circle().fill(Color.primary.opacity(0.05))
+                    NativeControlGlass(cornerRadius: size / 2)
+                }.allowsHitTesting(false)
+            }
+        } else {
+            background(Color.primary.opacity(0.08), in: Circle())
+        }
+    }
+}
+
+// MARK: - Apple HIG Two-Layer Menu Bar Panel
+
+struct AwakePanelView: View {
+    @ObservedObject var vm: AwakeViewModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topControlLayer
+            Group {
+                if vm.isSettingsOpen {
+                    settingsContentLayer.transition(.opacity)
+                } else {
+                    mainContentLayer.transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            bottomControlLayer
+        }
+        .frame(width: 320)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private var topControlLayer: some View {
+        if vm.isSettingsOpen {
+            HStack(spacing: 8) {
+                Text("Settings").font(.headline).padding(.leading, 4)
+                Spacer()
+                Button {
+                    withAnimation(.snappy(duration: 0.16)) { vm.isSettingsOpen = false }
+                } label: {
+                    Text("Done")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .controlGlassCapsule(height: 28)
+            }
+            .frame(minHeight: 32)
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+        } else {
+            HStack(spacing: 8) {
+                Text("Awake").font(.headline).padding(.leading, 4)
+                Spacer()
+            }
+            .frame(minHeight: 32)
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private var mainContentLayer: some View {
+        VStack(spacing: 10) {
+            // Primary Toggle Card
+            HStack(spacing: 10) {
+                Image(systemName: vm.isOn ? "cup.and.heat.waves.fill" : "cup.and.saucer")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(vm.isOn ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                    .frame(width: 24, height: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Keep Awake").font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                    Text(vm.mainSubtitle).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+
+                Spacer(minLength: 8)
+
+                Toggle("", isOn: Binding(
+                    get: { vm.isOn },
+                    set: { newValue in withAnimation(.snappy(duration: 0.16)) { vm.setKeepAwake(newValue) } }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .background(
+                vm.isOn
+                    ? Color.accentColor.opacity(vm.isHoveringMainCard ? 0.18 : 0.14)
+                    : Color.primary.opacity(vm.isHoveringMainCard ? 0.085 : 0.055),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .onTapGesture {
+                withAnimation(.snappy(duration: 0.16)) { vm.setKeepAwake(!vm.isOn) }
+            }
+            .onHover { vm.isHoveringMainCard = $0 }
+
+            // Auto-Off Timer Card
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("Auto-Off").font(.subheadline).foregroundStyle(.primary)
+                    Spacer(minLength: 6)
+                    HStack(spacing: 2) {
+                        ForEach(AutoOffPreset.allCases) { preset in
+                            let selected = vm.autoOffPreset == preset
+                            Button {
+                                withAnimation(.snappy(duration: 0.16)) { vm.selectAutoOff(preset) }
+                            } label: {
+                                Text(preset.label)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.85))
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 24)
+                                    .background(selected ? Color.accentColor : Color.clear, in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(2.5)
+                    .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+
+                if let cd = vm.countdownText {
+                    Divider().opacity(0.45).padding(.leading, 12)
+                    HStack(spacing: 6) {
+                        Image(systemName: "timer")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("Ends in \(cd)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        Spacer()
+                        Button {
+                            withAnimation(.snappy(duration: 0.16)) { vm.selectAutoOff(.off) }
+                        } label: {
+                            Text("Cancel")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.09), in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                }
+            }
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+    }
+
+    private var settingsContentLayer: some View {
+        VStack(spacing: 10) {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Battery Cutoff").font(.subheadline)
+                        Spacer()
+                        Text("\(vm.batteryFloorPercent)%")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(vm.batteryFloorPercent) },
+                            set: { vm.setBatteryFloor(Int($0.rounded())) }
+                        ),
+                        in: Double(floorMin)...Double(floorMax)
+                    )
+                    .controlSize(.small)
+                    HStack {
+                        Text("\(floorMin)%").font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                        Spacer()
+                        Text("\(floorMax)%").font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+                Divider().opacity(0.45).padding(.leading, 12)
+
+                HStack {
+                    Text("Launch at Login").font(.subheadline)
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { vm.launchAtLogin },
+                        set: { vm.setLaunchAtLogin($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            }
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            Button {
+                NSApplication.shared.terminate(nil)
+            } label: {
+                HStack {
+                    Text("Quit Awake")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(vm.isHoveringQuit ? Color.red : Color.primary)
+                    Spacer()
+                    Text("⌘Q").font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    vm.isHoveringQuit ? Color.red.opacity(0.12) : Color.primary.opacity(0.055),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .onHover { vm.isHoveringQuit = $0 }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+    }
+
+    private var bottomControlLayer: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(vm.statusColor).frame(width: 6, height: 6)
+                Text(vm.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Spacer()
+            Button {
+                withAnimation(.snappy(duration: 0.16)) { vm.isSettingsOpen.toggle() }
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(vm.isSettingsOpen ? .white : .primary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .controlGlassCircle(size: 28, tint: vm.isSettingsOpen ? .accentColor : nil)
+            .help("Settings")
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+    }
+}
+
+// MARK: - App Lifecycle & Popover
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    let viewModel = AwakeViewModel()
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var localKeyMonitor: Any?
+    private var lastClosedAt: Date = .distantPast
+
+    private let offGlyph = makeCupGlyph(.off)
+    private let onGlyph = makeCupGlyph(.on)
+    private let armedGlyph = makeCupGlyph(.armed)
+    private var currentGlyph: SleepGlyph = .off
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--snapshot"), idx + 1 < args.count {
+            renderSnapshotsAndExit(to: URL(fileURLWithPath: args[idx + 1], isDirectory: true))
+            return
+        }
+        if args.contains("--enable-login") {
+            viewModel.setLaunchAtLogin(true)
+        }
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.image = offGlyph
+            button.target = self
+            button.action = #selector(togglePopoverFromStatusItem(_:))
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+            button.toolTip = "Awake"
+        }
+        statusItem = item
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = true
+        pop.delegate = self
+        let hosting = NSHostingController(rootView: AwakePanelView(vm: viewModel))
+        hosting.sizingOptions = [.preferredContentSize]
+        pop.contentViewController = hosting
+        popover = pop
+
+        viewModel.onGlyphChanged = { [weak self] glyph, tip in
+            self?.updateStatusItem(glyph: glyph, toolTip: tip)
+        }
+        viewModel.startMonitoring()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        removeKeyMonitor()
+        viewModel.stopMonitoring()
+    }
+
+    private func updateStatusItem(glyph: SleepGlyph, toolTip: String) {
+        guard let button = statusItem?.button else { return }
+        let targetImage: NSImage
+        switch glyph {
+        case .off: targetImage = offGlyph
+        case .on: targetImage = onGlyph
+        case .armed: targetImage = armedGlyph
+        }
+        if glyph != currentGlyph {
+            currentGlyph = glyph
+            button.image = targetImage
+            pulseStatusItem()
+        }
+        button.toolTip = toolTip
+    }
+
+    private func pulseStatusItem() {
+        guard let b = statusItem?.button else { return }
+        b.wantsLayer = true
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 0.3
+        pulse.toValue = 1.0
+        pulse.duration = 0.34
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        b.layer?.add(pulse, forKey: "statePulse")
+    }
+
+    @objc private func togglePopoverFromStatusItem(_ sender: Any?) {
+        guard let pop = popover else { return }
+        if pop.isShown {
+            pop.performClose(sender)
+        } else if Date().timeIntervalSince(lastClosedAt) > 0.20 {
+            showPopover()
+        }
+    }
+
+    private func showPopover() {
+        guard let pop = popover, let button = statusItem?.button, !pop.isShown else { return }
+        pop.behavior = .transient
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let anchor = button.window?.contentView ?? button
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        pop.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        statusItem?.button?.highlight(true)
+        viewModel.popoverOpened()
+        installKeyMonitor()
+    }
+
+    func popoverShouldClose(_ popover: NSPopover) -> Bool { true }
+
+    func popoverDidClose(_ notification: Notification) {
+        lastClosedAt = Date()
+        removeKeyMonitor()
+        statusItem?.button?.highlight(false)
+        viewModel.popoverClosed()
+    }
+
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags == .command, let chars = event.charactersIgnoringModifiers?.lowercased(), chars == "q" {
+                NSApplication.shared.terminate(nil)
+                return nil
+            }
+            if event.keyCode == 53 {
+                if viewModel.isSettingsOpen {
+                    withAnimation(.snappy(duration: 0.16)) { self.viewModel.isSettingsOpen = false }
+                    return nil
+                }
+                popover?.performClose(nil)
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
+    }
+
+    private func renderSnapshotsAndExit(to outDir: URL) {
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        func capture(name: String, appearanceName: NSAppearance.Name) {
+            let appearance = NSAppearance(named: appearanceName)
+            let isDark = (appearanceName == .darkAqua)
+            let root = ZStack {
+                (isDark ? Color(white: 0.06) : Color(white: 0.88))
+                AwakePanelView(vm: viewModel)
+                    .background(
+                        isDark ? Color(white: 0.14).opacity(0.95) : Color(white: 0.97).opacity(0.96),
+                        in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    )
+                    .shadow(color: .black.opacity(isDark ? 0.45 : 0.16), radius: 18, y: 8)
+                    .padding(20)
+            }
+            .environment(\.colorScheme, isDark ? .dark : .light)
+            .fixedSize()
+
+            let host = NSHostingView(rootView: root)
+            host.appearance = appearance
+            let fitting = host.fittingSize
+            host.frame = NSRect(origin: .zero, size: fitting)
+            host.layoutSubtreeIfNeeded()
+            let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            win.appearance = appearance
+            win.contentView = host
+            win.layoutIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: outDir.appendingPathComponent("\(name).png"))
+            }
+        }
+
+        // 1. Main OFF
+        viewModel.isSettingsOpen = false
+        viewModel.isOn = false
+        viewModel.isArmedOnBattery = false
+        viewModel.autoOffPreset = .off
+        viewModel.countdownText = nil
+        capture(name: "main-off-dark", appearanceName: .darkAqua)
+        capture(name: "main-off-light", appearanceName: .aqua)
+
+        // 2. Main ON (on battery with timer countdown active)
+        viewModel.isOn = true
+        viewModel.isArmedOnBattery = true
+        viewModel.batteryPercent = 84
+        viewModel.batteryFloorPercent = 10
+        viewModel.autoOffPreset = .twoHours
+        viewModel.countdownText = "1:59:42"
+        capture(name: "main-on-dark", appearanceName: .darkAqua)
+        capture(name: "main-on-light", appearanceName: .aqua)
+
+        // 3. Settings
+        viewModel.isSettingsOpen = true
+        viewModel.launchAtLogin = true
+        capture(name: "settings-dark", appearanceName: .darkAqua)
+        capture(name: "settings-light", appearanceName: .aqua)
+
+        NSApplication.shared.terminate(nil)
+    }
+}
+
+nonisolated(unsafe) private var delegateKey: UInt8 = 0
+
 @main
-enum SleeplessApp {
+enum AwakeApp {
     @MainActor
     static func main() {
         let app = NSApplication.shared
@@ -701,5 +937,3 @@ enum SleeplessApp {
         app.run()
     }
 }
-
-nonisolated(unsafe) private var delegateKey = 0

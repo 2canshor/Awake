@@ -1,0 +1,8 @@
+# Awake passwordless grant — template.
+#
+# install.sh / grant.sh substitutes __USER__ with your login name and installs
+# the result to /etc/sudoers.d/awake-disablesleep, owned root:wheel, mode 0440.
+#
+# It grants ONE user the right to run, as root, EXACTLY these two fully-specified
+# commands and NOTHING else.
+__USER__ ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
