@@ -44,12 +44,12 @@ private enum ToggleResult: Equatable {
     case failed(String)
 }
 
-private func makeCupGlyph(_ glyph: SleepGlyph) -> NSImage {
+private func makeAwakeGlyph(_ glyph: SleepGlyph) -> NSImage {
     let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular).applying(.init(scale: .medium))
-    let name = (glyph == .off) ? "cup.and.saucer" : "cup.and.heat.waves.fill"
+    let name = (glyph == .off) ? "eye" : "eye.fill"
     let base = NSImage(systemSymbolName: name, accessibilityDescription: "Awake")?
         .withSymbolConfiguration(cfg)
-        ?? NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "Awake")
+        ?? NSImage(systemSymbolName: "eye", accessibilityDescription: "Awake")
         ?? NSImage()
 
     guard glyph == .armed else {
@@ -64,8 +64,13 @@ private func makeCupGlyph(_ glyph: SleepGlyph) -> NSImage {
     let composed = NSImage(size: size)
     composed.lockFocus()
     base.draw(in: NSRect(origin: .zero, size: size))
-    let d = max(size.height * 0.26, 4)
-    let dot = NSBezierPath(ovalIn: NSRect(x: size.width - d, y: size.height - d, width: d, height: d))
+    let d: CGFloat = 4.0
+    let dot = NSBezierPath(ovalIn: NSRect(
+        x: size.width - d,
+        y: size.height - d,
+        width: d,
+        height: d
+    ))
     NSColor.black.setFill()
     dot.fill()
     composed.unlockFocus()
@@ -521,7 +526,7 @@ struct AwakePanelView: View {
         VStack(spacing: 10) {
             // Primary Toggle Card
             HStack(spacing: 10) {
-                Image(systemName: vm.isOn ? "cup.and.heat.waves.fill" : "cup.and.saucer")
+                Image(systemName: vm.isOn ? "eye.fill" : "eye")
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(vm.isOn ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
                     .frame(width: 24, height: 24)
@@ -728,9 +733,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var localKeyMonitor: Any?
     private var lastClosedAt: Date = .distantPast
 
-    private let offGlyph = makeCupGlyph(.off)
-    private let onGlyph = makeCupGlyph(.on)
-    private let armedGlyph = makeCupGlyph(.armed)
+    private let offGlyph = makeAwakeGlyph(.off)
+    private let onGlyph = makeAwakeGlyph(.on)
+    private let armedGlyph = makeAwakeGlyph(.armed)
     private var currentGlyph: SleepGlyph = .off
 
     func applicationDidFinishLaunching(_ notification: Notification) {

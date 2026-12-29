@@ -1,11 +1,11 @@
 // Awake app icon generator (native AppKit vector render).
-// Renders Apple's `cup.and.heat.waves.fill` SF Symbol in crisp white on a
-// continuous-curvature macOS squircle in refined system blue -> indigo gradient.
+// Renders Apple's `eye.fill` SF Symbol in crisp white on a
+// continuous-curvature macOS squircle in an obsidian-indigo gradient.
 import AppKit
 
-let plateTop = NSColor(srgbRed: 64/255.0, green: 156/255.0, blue: 255/255.0, alpha: 1) // #409CFF system blue light
-let plateMid = NSColor(srgbRed: 24/255.0, green: 112/255.0, blue: 242/255.0, alpha: 1) // #1870F2 Apple blue
-let plateBot = NSColor(srgbRed: 72/255.0, green:  74/255.0, blue: 214/255.0, alpha: 1) // #484AD6 deep indigo
+let plateTop = NSColor(srgbRed: 58/255.0, green: 72/255.0, blue: 112/255.0, alpha: 1) // #3A4870 slate indigo
+let plateMid = NSColor(srgbRed: 30/255.0, green: 36/255.0, blue:  58/255.0, alpha: 1) // #1E243A deep midnight
+let plateBot = NSColor(srgbRed: 16/255.0, green: 18/255.0, blue:  30/255.0, alpha: 1) // #10121E obsidian
 
 let outDir = CommandLine.arguments.count > 1
     ? CommandLine.arguments[1]
@@ -60,7 +60,7 @@ func renderIcon(_ S: CGFloat) -> NSBitmapImageRep {
 
     let sheen = CGGradient(
         colorsSpace: cs,
-        colors: [NSColor(white: 1, alpha: 0.28).cgColor, NSColor(white: 1, alpha: 0).cgColor] as CFArray,
+        colors: [NSColor(white: 1, alpha: 0.22).cgColor, NSColor(white: 1, alpha: 0).cgColor] as CFArray,
         locations: [0, 1]
     )!
     let gc = CGPoint(x: plate.minX + plate.width * 0.30, y: plate.maxY - plate.height * 0.24)
@@ -68,24 +68,22 @@ func renderIcon(_ S: CGFloat) -> NSBitmapImageRep {
     cg.restoreGState()
 
     let small = S <= 64
-    let symName = small ? "cup.and.saucer.fill" : "cup.and.heat.waves.fill"
-    let cupFrac: CGFloat = small ? 0.64 : 0.60
+    let glyphFrac: CGFloat = small ? 0.68 : 0.62
     let cfg = NSImage.SymbolConfiguration(
-        pointSize: plate.width * (small ? 0.70 : 0.62),
+        pointSize: plate.width * (small ? 0.72 : 0.64),
         weight: small ? .medium : .regular
     )
-    if let sym = (NSImage(systemSymbolName: symName, accessibilityDescription: nil)
-        ?? NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: nil))?
+    if let sym = NSImage(systemSymbolName: "eye.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(cfg) {
         let sz = sym.size
-        let scale = (plate.width * cupFrac) / max(sz.width, sz.height)
+        let scale = (plate.width * glyphFrac) / max(sz.width, sz.height)
         let w = sz.width * scale, h = sz.height * scale
         let r = NSRect(x: plate.midX - w / 2, y: plate.midY - h / 2, width: w, height: h)
         cg.saveGState()
         cg.setShadow(
-            offset: CGSize(width: 0, height: -S * 0.006),
-            blur: S * 0.016,
-            color: NSColor(srgbRed: 0.06, green: 0.14, blue: 0.42, alpha: 0.45).cgColor
+            offset: CGSize(width: 0, height: -S * 0.008),
+            blur: S * 0.020,
+            color: NSColor(srgbRed: 0.02, green: 0.03, blue: 0.08, alpha: 0.50).cgColor
         )
         let tinted = NSImage(size: sz)
         tinted.lockFocus()
